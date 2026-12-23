@@ -1,0 +1,21 @@
+build.sbt
+  s_99149a04ea4a5d::t_0886432f36f7d5 3
+project/build.properties
+  s_99149a04ea4a5d::t_8b5e6075088dec 1
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "7315ca1ae797e100a89e5aeac8a08670368201c4",
+  "prompts": {},
+  "sessions": {
+    "s_99149a04ea4a5d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "bfd92bf7-6870-4f5d-9af3-4a95fa8b58c7",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
