@@ -1,5 +1,5 @@
 ThisBuild / organization := "io.appthreat"
-ThisBuild / version      := "3.1.2"
+ThisBuild / version      := "3.1.3"
 ThisBuild / scalaVersion := "3.10.1"
 
 // sbt 2 applies bare settings to every subproject, so root-only settings live on the root project
