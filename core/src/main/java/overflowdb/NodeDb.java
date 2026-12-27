@@ -803,16 +803,39 @@ public abstract class NodeDb extends Node {
   }
 
   /**
-   * grow the adjacentNodesWithEdgeProperties array
-   * <p>
-   * preallocates more space than immediately necessary, so we don't need to grow the array every time
-   * (tradeoff between performance and memory).
-   * grows with the square root of the double of the current capacity.
+   * Makes room for `edgeCount` further edges in the block of the given direction and label, so that a caller which
+   * knows the number of edges in advance, such as the deserializer, gets an array of the exact size instead of one
+   * grown edge by edge. It adds no edges and does not mark the node as dirty.
+   * This function is only formally public to simplify internal organization of overflowdb.
+   */
+  public final synchronized void reserveAdjacentNodes(Direction direction, String edgeLabel, int edgeCount) {
+    int offsetPos = getPositionInEdgeOffsets(direction, edgeLabel);
+    /* an unsupported label is reported by storeAdjacentNode */
+    if (offsetPos == -1 || edgeCount <= 0) return;
+    AdjacentNodes tmp = this.adjacentNodes;
+    int length = blockLength(tmp, offsetPos);
+    int insertAt = startIndex(tmp, offsetPos) + length;
+    this.adjacentNodes = insertEmptySlots(tmp, offsetPos, insertAt, Math.multiplyExact(edgeCount, getStrideSize(edgeLabel)));
+  }
+
+  /**
+   * Grows a full block so that it can take another edge: by half of the edges it holds, and by one edge at least
+   * (room for 1, 2, 3, 4, 6, 9, 13, ... edges when it is filled one by one). Most blocks hold a single edge, which
+   * gets exactly the room it needs, and a large block keeps at most about a third of itself empty while the number
+   * of copies stays logarithmic in its size. All blocks share one array, so each growth copies all of them.
    */
   private AdjacentNodes growAdjacentNodesWithEdgeProperties(
           AdjacentNodes adjacentNodesOld, int offsetPos, int strideSize, int insertAt, int currentLength) {
-    int growthEmptyFactor = 2;
-    int additionalEntriesCount = (currentLength + strideSize) * growthEmptyFactor;
+    int additionalEdges = Math.max(1, currentLength / strideSize / 2);
+    return insertEmptySlots(adjacentNodesOld, offsetPos, insertAt, additionalEdges * strideSize);
+  }
+
+  /**
+   * Returns a copy of the container with `additionalEntriesCount` empty slots at `insertAt`, which is the end of the
+   * block at `offsetPos`. The blocks after it move up accordingly.
+   */
+  private AdjacentNodes insertEmptySlots(
+          AdjacentNodes adjacentNodesOld, int offsetPos, int insertAt, int additionalEntriesCount) {
     Object[] nodesWithEdgePropertiesOld = adjacentNodesOld.nodesWithEdgeProperties;
     int newSize = nodesWithEdgePropertiesOld.length + additionalEntriesCount;
     Object[] nodesWithEdgePropertiesNew = new Object[newSize];
