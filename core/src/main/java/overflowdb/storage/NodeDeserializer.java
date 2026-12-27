@@ -2,6 +2,7 @@ package overflowdb.storage;
 
 import org.msgpack.core.MessagePack;
 import org.msgpack.core.MessageUnpacker;
+import org.msgpack.core.buffer.ArrayBufferInput;
 import org.msgpack.value.ArrayValue;
 import org.msgpack.value.ImmutableValue;
 import org.msgpack.value.Value;
@@ -28,6 +29,14 @@ public class NodeDeserializer extends BookKeeper {
      * empty array avoids millions of throwaway allocations on the deserialization hot path. */
     private static final Object[] EMPTY_PROPERTIES = new Object[0];
 
+    /**
+     * The unpacker a thread reuses from one record to the next, as NodeSerializer reuses its packer: an unpacker
+     * allocates its string decode buffer (16 KB) on the first string it reads, far more than most records hold.
+     * It is taken out while in use, so that a node factory which reads another record gets its own, and only a
+     * successful read puts it back.
+     */
+    private static final ThreadLocal<MessageUnpacker> IDLE_UNPACKER = new ThreadLocal<>();
+
     protected final Graph graph;
     private final Map<String, NodeFactory<?>> nodeFactoryByLabel;
     private final OdbStorage storage;
@@ -52,7 +61,8 @@ public class NodeDeserializer extends BookKeeper {
         if (null == bytes)
             return null;
 
-        try (MessageUnpacker unpacker = MessagePack.newDefaultUnpacker(bytes)) {
+        try {
+            final MessageUnpacker unpacker = borrowUnpacker(bytes);
             final long id = unpacker.unpackLong();
             final int labelStringId = unpacker.unpackInt();
             final Object[] properties = unpackProperties(unpacker);
@@ -63,12 +73,13 @@ public class NodeDeserializer extends BookKeeper {
             NodeDb node = ((NodeFactory) getNodeFactory(label)).createNode(graph, id, ref);
             PropertyHelper.attachProperties(node, properties);
 
-            deserializeEdges(unpacker, node, Direction.OUT);
-            deserializeEdges(unpacker, node, Direction.IN);
+            deserializeEdges(unpacker, node, Direction.OUT, bytes.length);
+            deserializeEdges(unpacker, node, Direction.IN, bytes.length);
 
             node.markAsClean();
             node.markPersistedAt(node._changeCount());
 
+            returnUnpacker(unpacker);
             if (statsEnabled) recordStatistics(startTimeNanos);
             return node;
         } finally {
@@ -76,7 +87,7 @@ public class NodeDeserializer extends BookKeeper {
         }
     }
 
-    private void deserializeEdges(MessageUnpacker unpacker, NodeDb node, Direction direction) throws IOException {
+    private void deserializeEdges(MessageUnpacker unpacker, NodeDb node, Direction direction, int recordSize) throws IOException {
         int edgeTypesCount = unpacker.unpackInt();
         for (int edgeTypeIdx = 0; edgeTypeIdx < edgeTypesCount; edgeTypeIdx++) {
             int edgeLabelId = unpacker.unpackInt();
@@ -85,6 +96,8 @@ public class NodeDeserializer extends BookKeeper {
                     storage::reverseLookupStringToIntMapping);
             int edgeCount = unpacker.unpackInt();
             boolean hasProperties = hasEdgeProperties(node, edgeLabel);
+            // every edge takes at least one byte, so a corrupt count cannot reserve more than the record could hold
+            node.reserveAdjacentNodes(direction, edgeLabel, Math.min(edgeCount, recordSize));
             for (int edgeIdx = 0; edgeIdx < edgeCount; edgeIdx++) {
                 long adjacentNodeId = unpacker.unpackLong();
                 NodeRef<?> adjacentNode = (NodeRef) graph.node(adjacentNodeId);
@@ -107,12 +120,24 @@ public class NodeDeserializer extends BookKeeper {
      * only deserialize the part we're keeping in memory, used during startup when initializing from disk
      */
     public final NodeRef<?> deserializeRef(byte[] bytes) throws IOException {
-        try (MessageUnpacker unpacker = MessagePack.newDefaultUnpacker(bytes)) {
-            long id = unpacker.unpackLong();
-            int labelStringId = unpacker.unpackInt();
-            String label = storage.reverseLookupStringToIntMapping(labelStringId);
-            return createNodeRef(id, label);
-        }
+        final MessageUnpacker unpacker = borrowUnpacker(bytes);
+        long id = unpacker.unpackLong();
+        int labelStringId = unpacker.unpackInt();
+        returnUnpacker(unpacker);
+        return createNodeRef(id, storage.reverseLookupStringToIntMapping(labelStringId));
+    }
+
+    private static MessageUnpacker borrowUnpacker(byte[] bytes) throws IOException {
+        MessageUnpacker unpacker = IDLE_UNPACKER.get();
+        if (unpacker == null) return MessagePack.newDefaultUnpacker(bytes);
+        IDLE_UNPACKER.set(null);
+        unpacker.reset(new ArrayBufferInput(bytes));
+        return unpacker;
+    }
+
+    private static void returnUnpacker(MessageUnpacker unpacker) throws IOException {
+        unpacker.close(); // lets go of the record's array; reset() makes the unpacker usable again
+        IDLE_UNPACKER.set(unpacker);
     }
 
     private Object[] unpackProperties(MessageUnpacker unpacker) throws IOException {
