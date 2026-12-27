@@ -10,8 +10,11 @@ import java.util.List;
 import java.util.Spliterator;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.ForkJoinWorkerThread;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.stream.IntStream;
 
 /**
@@ -87,7 +90,7 @@ public class NodesWriter {
         long nodesSerialized = 0;
         long bytesSerialized = 0;
         for (int from = 0; from < total; ) {
-            final SerializedNode[] batch = await(next);
+            final SerializedNode[] batch = await(next, SERIALIZER_POOL);
             final int nextFrom = from + batch.length;
             long batchBytes = 0;
             for (SerializedNode serializedNode : batch) {
@@ -146,13 +149,39 @@ public class NodesWriter {
         }
     }
 
-    /** Rethrows a serialization failure as the RuntimeException it was, not wrapped in a CompletionException. */
-    private static SerializedNode[] await(CompletableFuture<SerializedNode[]> future) {
+    /**
+     * Waits for a result computed on `pool`. Rethrows a failure as the RuntimeException it was, not wrapped in a
+     * CompletionException.
+     *
+     * <p>A task that runs out of memory may not even have the memory to report that, and its future then never
+     * completes. The eviction thread waited for it for good, and with it the thread that closes the graph. A pool with
+     * nothing left to do will not complete the future any more, so that counts as a failure.
+     */
+    static <T> T await(CompletableFuture<T> future, ForkJoinPool pool) {
+        boolean interrupted = false;
         try {
+            while (!future.isDone()) {
+                try {
+                    future.get(1, TimeUnit.SECONDS);
+                } catch (TimeoutException e) {
+                    // in this order: a task completes its future before the pool counts as idle
+                    if (pool.isQuiescent() && !future.isDone()) {
+                        throw new IllegalStateException("a batch of nodes was not serialized, probably for lack of memory");
+                    }
+                    // a pool that could not start a thread for a queued task tries again on the next submission
+                    pool.execute(() -> {});
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                } catch (ExecutionException e) {
+                    break; // join throws it
+                }
+            }
             return future.join();
         } catch (CompletionException e) {
             if (e.getCause() instanceof RuntimeException cause) throw cause;
             throw e;
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt();
         }
     }
 
@@ -185,21 +214,20 @@ public class NodesWriter {
         }
 
         if (nodeDb == null) return null;
-        if (nodeDb.isDirty()) {
-            try {
-                /* read before serializing: a change after this read is newer than what gets written */
-                final int version = nodeDb._changeCount();
-                byte[] data = nodeSerializer.serialize(nodeDb);
-                return new SerializedNode(ref, nodeDb, data, version);
-            } catch (IOException | RuntimeException e) {
-                /* serialize marked the node clean before it failed: mark it dirty again so it is not taken for saved */
-                nodeDb.markAsDirty();
-                failures.add(ref, e instanceof RuntimeException re ? re : new RuntimeException(e));
-                return null;
-            }
-        }
         if (nodeDb.isPersistedAndClean()) return new SerializedNode(ref, nodeDb, null, -1);
-        return null;
+        /* Not only dirty nodes: serializing marks a node clean, and if its batch then fails, or storage does, the node
+         * is clean without being in storage. It was skipped from then on, and missing from the saved graph. */
+        try {
+            /* read before serializing: a change after this read is newer than what gets written */
+            final int version = nodeDb._changeCount();
+            byte[] data = nodeSerializer.serialize(nodeDb);
+            return new SerializedNode(ref, nodeDb, data, version);
+        } catch (IOException | RuntimeException e) {
+            /* serialize marked the node clean before it failed: mark it dirty again so it is not taken for saved */
+            nodeDb.markAsDirty();
+            failures.add(ref, e instanceof RuntimeException re ? re : new RuntimeException(e));
+            return null;
+        }
     }
 
     private static class SerializedNode {
